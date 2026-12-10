@@ -120,8 +120,8 @@ bool comboHandled = false;
 // Tach interrupts
 // ---------------------------------------------------------------
 
-IRAM_ATTR void tach0ISR() { tachPulses[0]++; }
-IRAM_ATTR void tach1ISR() { tachPulses[1]++; }
+IRAM_ATTR void tach0ISR() { tachPulses[0] = tachPulses[0] + 1; }
+IRAM_ATTR void tach1ISR() { tachPulses[1] = tachPulses[1] + 1; }
 
 void (*const tachISRs[NUM_FANS])() = {tach0ISR, tach1ISR};
 
