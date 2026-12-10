@@ -1,3 +1,13 @@
+/*
+  ESP8266 shim for the ESP32 Arduino core 3.x LEDC API.
+
+  Lets the sketch call ledcAttach(pin, freq, bits) and
+  ledcWrite(pin, duty) on an ESP8266 by mapping them onto
+  analogWriteFreq(), analogWriteRange() and analogWrite().
+  The ESP8266 has one PWM frequency and range for all pins, so
+  the last ledcAttach() call sets them for every channel.
+*/
+
 #pragma once
 #include <Arduino.h>
 

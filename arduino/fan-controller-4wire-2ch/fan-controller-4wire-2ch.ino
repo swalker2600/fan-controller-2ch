@@ -1,115 +1,103 @@
-/* NOTES
+/*
+  2-channel 4-wire PWM fan controller
+  ESP8266 (Wemos D1 mini)
 
-fan power must be off to program board (had to reuse a serial pin)
+  copyright 2026 by steve walker
+  released under the GNU GPL v3
 
-ledcCompat8266.h is a non-standard libary
+  Controls the speed of two standard 4-wire PC fans with the two case
+  buttons or from a web page over Wi-Fi. Shows each fan's duty cycle
+  (PWM %) and measured speed (RPM) on the OLED and on the web page.
+  Settings are saved to flash and restored after a power loss.
+
+  There is also a 4-channel version for the ESP32-S3:
+  https://github.com/swalker2600/fan-controller-4ch
+
+  Buttons
+    UP          raise the selected fan by 5%
+    DOWN        lower the selected fan by 5%
+    UP + DOWN   select the next fan
+
+  Web interface
+    GET  /                       control page
+    GET  /status                 JSON: ip, selected fan, rpm and duty per fan
+    POST /set?fan=N&duty=D       set fan N (0-based) to D% (0-100, 5% steps)
+
+  Notes
+    - Turn the fan power off while uploading. Fan 2's tach line uses the
+      RX pin (GPIO3), which shares the USB serial port.
+    - ledcCompat8266.h (in this folder) maps the ESP32 ledcAttach() and
+      ledcWrite() calls onto the ESP8266's analogWrite().
+    - Preferences on the ESP8266 needs the "Preferences" library by
+      Volodymyr Shymanskyy from the Library Manager.
+
+  See README.md for the parts list and wiring diagram.
 */
 
 #include <Arduino.h>
 #include <Wire.h>
 #include <U8g2lib.h>
 #include <Preferences.h>
-#include <ledcCompat8266.h>
-
-/* 
-This is a 2 channel fan controller for 4-wire fans for the esp8266 wemos D1 mini
-baords.  There is also a 4 channel version that uses the esp32-s3 dev board.
-
-It allows you to control the speed via the case buttons or via wifi.  It stores
-your speed settings in non-volatile memory and retores them after power loss.  
-It displays the current fan settings (PWM %) and speed (RPM) on the OLED display
-and on the website.
-
-It was built for an wemos d1 mini board, but any board with wifi and enough pins
-will work with minor changes.
-
-You need 2 PWM pins for the speed control and 2 interrupt capable pins to 
-measure the current speed as well as two pins for the I2C
-display.
-
-You need to change the wifi essid name and password below to match your local
-wifi network.
-
-Hardware Needed-
-	1 esp32-s3 (4 channels) or wemos d1 mini esp-8266 (2 channels)
-	1 oled display (SH1106 OLED128x64 for 4 channel or SSD1306 OLED 128x32 for 2 channel)
-	2 12mm momentary push buttons
-	2 2.2kOhm resistors
-	2 10kOhm resistors
-	1 small pref board 52x82 - I used a ElectroCookie 
-	
-	I used the SH1106 oled 1.3" on the 4 channel, but if you change the oled 
-	constructor below you could use the ssd1306 display.
-	
-	You need to make a small board with 1 transistor and two resistors per 
-	channel to isolate you PWM pins from the fan's PWM wire.  I used one 2.2 
-	kOhm and one 10 kOhm resistor per channel and one 2n2222 NPN transistor.  
-
-	You could also use one other resistor for a pullup on the tach wire, but I 
-	just used the built-in INPUT_PULLUP mode of the esp board and it worked fine
-	for me. If your tach reading is unstable place a resistor between vcc and 
-	the tach wire.
-
-	I'll include a picture of my 2 channel board because it's less clutered.  
-	It's the same thing for each channel.
-*/
-
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include "ledcCompat8266.h"
+#include "webpage.h"
 
-ESP8266WebServer server(80);
+// ---------------------------------------------------------------
+// User settings
+// ---------------------------------------------------------------
+
+// Wi-Fi network
+const char* WIFI_SSID     = "YOURSSID";
+const char* WIFI_PASSWORD = "YOURPASSWORD";
 
 constexpr uint8_t NUM_FANS = 2;
 
-// Wi-Fi network
-const char* WIFI_SSID = "YOURESSID";
-const char* WIFI_PASSWORD = "YOURPASSWORD";
+// Wemos D1 mini pins (GPIO number, board label in the comment)
+constexpr uint8_t SDA_PIN = 4;                          // D2
+constexpr uint8_t SCL_PIN = 5;                          // D1
+const uint8_t PWM_PINS[NUM_FANS]  = {12, 14};           // D6, D5
+const uint8_t TACH_PINS[NUM_FANS] = {13, 3};            // D7, RX (must support interrupts)
+constexpr uint8_t UP_BUTTON_PIN   = 2;                  // D4
+constexpr uint8_t DOWN_BUTTON_PIN = 0;                  // D3
 
-// Example ESP32-S3 DevKit GPIO assignments
-constexpr uint8_t SDA_PIN = 4;
-constexpr uint8_t SCL_PIN = 5;
+// Tach pulses per revolution. Most PC fans give 2.
+const uint8_t PULSES_PER_REV[NUM_FANS] = {2, 2};
 
-const uint8_t PWM_PINS[NUM_FANS] = {12, 14 };
+// 128x32 SSD1306 OLED. Change the constructor for another display.
+U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
 
-// these need to support interrupts 
-const uint8_t TACH_PINS[NUM_FANS] = {13, 3};
+// ---------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------
 
-constexpr uint8_t UP_BUTTON_PIN = 2;
-constexpr uint8_t DOWN_BUTTON_PIN = 0;
+constexpr uint32_t PWM_FREQUENCY   = 25000;  // 4-wire fan spec: 25 kHz
+constexpr uint8_t  PWM_RESOLUTION  = 8;
+constexpr uint32_t PWM_MAX         = (1UL << PWM_RESOLUTION) - 1;
+constexpr uint32_t RPM_SAMPLE_MS   = 1000;
+constexpr uint8_t  DUTY_STEP       = 5;
+constexpr uint8_t  DEFAULT_DUTY    = 50;
+constexpr uint32_t DEBOUNCE_MS     = 30;
+constexpr uint32_t CHORD_WINDOW_MS = 100;    // wait this long for a two-button press
+constexpr uint32_t DISPLAY_MS      = 500;
+constexpr uint32_t WIFI_RETRY_MS   = 10000;
+constexpr char     PREF_NAMESPACE[] = "fancontrol";
 
-// Change if your fan's specification says otherwise.
-const uint8_t PULSES_PER_REV[NUM_FANS] = {2, 2 };
+// ---------------------------------------------------------------
+// State
+// ---------------------------------------------------------------
 
-constexpr uint32_t PWM_FREQUENCY = 25000;
-constexpr uint8_t PWM_RESOLUTION = 8;
-constexpr uint32_t RPM_SAMPLE_MS = 1000;
-constexpr uint8_t DUTY_STEP = 5;
-constexpr uint32_t CHORD_WINDOW_MS = 100;
-constexpr uint32_t WIFI_RETRY_MS = 10000;
-
-uint8_t dutyPercent[NUM_FANS] = {50, 50};
-
-//U8G2_SSD1305_128X32_NONAME_F_HW_I2C 
-
-U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C oled(
-    U8G2_R0, U8X8_PIN_NONE);
-
+ESP8266WebServer server(80);
 Preferences preferences;
-constexpr char PREF_NAMESPACE[] = "fancontrol";
 
-
-
-volatile uint32_t tachPulses[NUM_FANS] = {0, 0};
-uint32_t measuredRPM[NUM_FANS] = {0, 0 };
+uint8_t dutyPercent[NUM_FANS];
+volatile uint32_t tachPulses[NUM_FANS];
+uint32_t measuredRPM[NUM_FANS];
 
 uint8_t selectedFan = 0;
 uint32_t lastSampleMs = 0;
 uint32_t lastWiFiAttemptMs = 0;
 bool httpServerStarted = false;
-
-// A single button press waits briefly in case both buttons are pressed.
-uint8_t pendingButton = 0;  // 0 = none, 1 = up, 2 = down
-uint32_t pendingButtonAt = 0;
 
 struct Button {
   uint8_t pin;
@@ -119,187 +107,44 @@ struct Button {
   uint32_t changedAt;
 };
 
-Button upButton   = {UP_BUTTON_PIN, HIGH, HIGH, false, 0};
+Button upButton   = {UP_BUTTON_PIN,   HIGH, HIGH, false, 0};
 Button downButton = {DOWN_BUTTON_PIN, HIGH, HIGH, false, 0};
 
+// A single button press waits CHORD_WINDOW_MS in case both are pressed.
+enum PendingButton : uint8_t { PENDING_NONE, PENDING_UP, PENDING_DOWN };
+PendingButton pendingButton = PENDING_NONE;
+uint32_t pendingButtonAt = 0;
 bool comboHandled = false;
 
-// Web page served from flash.
-const char INDEX_HTML[] PROGMEM = R"rawliteral(
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Fan Controller</title>
-  <style>
-    :root {
-      color-scheme: dark;
-      font-family: system-ui, sans-serif;
-    }
-    body {
-      max-width: 760px;
-      margin: 0 auto;
-      padding: 16px;
-      background: #10151c;
-      color: #edf2f7;
-    }
-    h1 { margin-bottom: 4px; }
-    #network { color: #aab7c4; margin-bottom: 18px; }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 12px;
-    }
-    .card {
-      padding: 16px;
-      background: #1b2530;
-      border: 2px solid #344252;
-      border-radius: 12px;
-    }
-    .card.selected { border-color: #42c8a5; }
-    .card h2 { margin: 0 0 12px; font-size: 1.15rem; }
-    .selected-label { color: #42c8a5; font-size: 0.8rem; }
-    .reading { font-size: 1.2rem; margin: 8px 0; }
-    .duty { font-weight: 700; }
-    input[type=range] { width: 100%; margin: 14px 0; }
-    .hint, #message { color: #aab7c4; font-size: 0.9rem; }
-  </style>
-</head>
-<body>
-  <h1>Fan Controller</h1>
-  <div id="network">Connecting to controller…</div>
-  <div class="grid" id="fans"></div>
-  <p class="hint">Changes are applied when you release a slider.</p>
-  <div id="message"></div>
+// ---------------------------------------------------------------
+// Tach interrupts
+// ---------------------------------------------------------------
 
-  <script>
-    const fanContainer = document.getElementById('fans');
-    const networkLabel = document.getElementById('network');
-    const messageLabel = document.getElementById('message');
-    const sliders = [];
-    const rpmLabels = [];
-    const dutyLabels = [];
-    const cards = [];
-    let activeSlider = -1;
+IRAM_ATTR void tach0ISR() { tachPulses[0]++; }
+IRAM_ATTR void tach1ISR() { tachPulses[1]++; }
 
-    for (let i = 0; i < 2; i++) {
-      const card = document.createElement('section');
-      card.className = 'card';
-      card.innerHTML =
-        '<h2>Fan ' + (i + 1) +
-        ' <span class="selected-label"></span></h2>' +
-        '<div class="reading">Speed: <span class="rpm">--</span> RPM</div>' +
-        '<div class="reading">Duty: <span class="duty">--</span></div>' +
-        '<input type="range" min="0" max="100" step="5" value="50" ' +
-        'aria-label="Fan ' + (i + 1) + ' duty cycle">' +
-        '<div class="hint">Drag to set 0–100%</div>';
+void (*const tachISRs[NUM_FANS])() = {tach0ISR, tach1ISR};
 
-      fanContainer.appendChild(card);
-
-      const slider = card.querySelector('input');
-      const dutyLabel = card.querySelector('.duty');
-
-      slider.addEventListener('input', () => {
-        activeSlider = i;
-        dutyLabel.textContent = slider.value + '%';
-        messageLabel.textContent = 'Release the slider to apply the setting.';
-      });
-
-      slider.addEventListener('change', async () => {
-        const duty = Number(slider.value);
-        messageLabel.textContent = 'Applying Fan ' + (i + 1) + ' setting…';
-
-        try {
-          const response = await fetch(
-            '/set?fan=' + i + '&duty=' + duty,
-            { method: 'POST', cache: 'no-store' }
-          );
-
-          if (!response.ok) {
-            throw new Error('Controller returned HTTP ' + response.status);
-          }
-
-          messageLabel.textContent = 'Fan ' + (i + 1) + ' updated.';
-        } catch (error) {
-          messageLabel.textContent = 'Could not apply setting: ' + error.message;
-        }
-
-        activeSlider = -1;
-        refreshStatus();
-      });
-
-      cards.push(card);
-      sliders.push(slider);
-      rpmLabels.push(card.querySelector('.rpm'));
-      dutyLabels.push(dutyLabel);
-    }
-
-    async function refreshStatus() {
-      try {
-        const response = await fetch('/status', { cache: 'no-store' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-
-        const data = await response.json();
-        networkLabel.textContent = 'Connected — ' + data.ip;
-
-        for (let i = 0; i < data.fans.length; i++) {
-          const fan = data.fans[i];
-
-          rpmLabels[i].textContent = fan.rpm;
-          cards[i].classList.toggle('selected', i === data.selected);
-          cards[i].querySelector('.selected-label').textContent =
-            (i === data.selected) ? ' SELECTED' : '';
-
-          // Don't overwrite the slider while the user is dragging it.
-          if (activeSlider !== i) {
-            sliders[i].value = fan.duty;
-            dutyLabels[i].textContent = fan.duty + '%';
-          }
-        }
-      } catch (error) {
-        networkLabel.textContent = 'Controller unavailable; retrying…';
-      }
-    }
-
-    refreshStatus();
-    setInterval(refreshStatus, 1000);
-  </script>
-</body>
-</html>
-)rawliteral";
-
-#if defined(ESP8266)
-  #define ISR_ATTR IRAM_ATTR
-#elif defined(ESP32)
-  #define ISR_ATTR ARDUINO_ISR_ATTR
-#else
-  #define ISR_ATTR
-#endif
-
-ISR_ATTR void tach0ISR() { tachPulses[0]++; }
-ISR_ATTR void tach1ISR() { tachPulses[1]++; }
-
-void (*tachISRs[NUM_FANS])() = {
-  tach0ISR, tach1ISR
-};
+// ---------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------
 
 void loadSettings() {
-  uint8_t savedDuty[NUM_FANS] = {50, 50 };
+  for (uint8_t i = 0; i < NUM_FANS; i++) {
+    dutyPercent[i] = DEFAULT_DUTY;
+  }
 
   if (!preferences.begin(PREF_NAMESPACE, true)) {
     Serial.println("Could not open saved settings; using defaults.");
     return;
   }
 
-  if (preferences.getBytesLength("duty") == sizeof(savedDuty)) {
-    if (preferences.getBytes("duty", savedDuty, sizeof(savedDuty))
-        == sizeof(savedDuty)) {
-      for (uint8_t i = 0; i < NUM_FANS; i++) {
-        if (savedDuty[i] <= 100 &&
-            savedDuty[i] % DUTY_STEP == 0) {
-          dutyPercent[i] = savedDuty[i];
-        }
+  uint8_t savedDuty[NUM_FANS];
+  if (preferences.getBytesLength("duty") == sizeof(savedDuty) &&
+      preferences.getBytes("duty", savedDuty, sizeof(savedDuty)) == sizeof(savedDuty)) {
+    for (uint8_t i = 0; i < NUM_FANS; i++) {
+      if (savedDuty[i] <= 100 && savedDuty[i] % DUTY_STEP == 0) {
+        dutyPercent[i] = savedDuty[i];
       }
     }
   }
@@ -318,10 +163,8 @@ void saveSettings() {
     return;
   }
 
-  size_t dutyBytes =
-      preferences.putBytes("duty", dutyPercent, sizeof(dutyPercent));
-  size_t selectionBytes =
-      preferences.putUChar("selected", selectedFan);
+  size_t dutyBytes = preferences.putBytes("duty", dutyPercent, sizeof(dutyPercent));
+  size_t selectionBytes = preferences.putUChar("selected", selectedFan);
 
   if (dutyBytes != sizeof(dutyPercent) || selectionBytes != 1) {
     Serial.println("Could not save all settings.");
@@ -330,35 +173,29 @@ void saveSettings() {
   preferences.end();
 }
 
-// NPN transistor driver inverts the signal:
-// GPIO HIGH pulls the fan PWM wire LOW.
-void writeFanDuty(uint8_t fan) {
-  uint32_t fanDuty =
-      ((uint32_t)dutyPercent[fan] * 255 + 50) / 100;
+// ---------------------------------------------------------------
+// Fans
+// ---------------------------------------------------------------
 
-  uint32_t transistorDuty = 255 - fanDuty;
-  ledcWrite(PWM_PINS[fan], transistorDuty);
+// The NPN transistor inverts the signal: GPIO HIGH pulls the fan's
+// PWM wire LOW, so the GPIO duty is the inverse of the fan duty.
+void writeFanDuty(uint8_t fan) {
+  uint32_t fanDuty = ((uint32_t)dutyPercent[fan] * PWM_MAX + 50) / 100;
+  ledcWrite(PWM_PINS[fan], PWM_MAX - fanDuty);
 }
 
-void updateButton(Button &button, uint32_t now) {
-  button.pressedEvent = false;
-
-  bool raw = digitalRead(button.pin);
-
-  if (raw != button.lastRaw) {
-    button.lastRaw = raw;
-    button.changedAt = now;
+// Sets a fan's duty, then saves and redraws if anything changed.
+void setFanDuty(uint8_t fan, uint8_t duty) {
+  if (duty > 100) {
+    duty = 100;
   }
-
-  // 30 ms debounce
-  if ((now - button.changedAt >= 30) && raw != button.stable) {
-    button.stable = raw;
-
-    // INPUT_PULLUP: LOW means pressed.
-    if (button.stable == LOW) {
-      button.pressedEvent = true;
-    }
+  if (duty == dutyPercent[fan]) {
+    return;
   }
+  dutyPercent[fan] = duty;
+  writeFanDuty(fan);
+  saveSettings();
+  drawDisplay();
 }
 
 void updateRPM(uint32_t now) {
@@ -366,11 +203,9 @@ void updateRPM(uint32_t now) {
   if (elapsedMs < RPM_SAMPLE_MS) {
     return;
   }
-
   lastSampleMs = now;
 
   uint32_t pulses[NUM_FANS];
-
   noInterrupts();
   for (uint8_t i = 0; i < NUM_FANS; i++) {
     pulses[i] = tachPulses[i];
@@ -380,20 +215,22 @@ void updateRPM(uint32_t now) {
 
   for (uint8_t i = 0; i < NUM_FANS; i++) {
     if (PULSES_PER_REV[i] > 0) {
-      measuredRPM[i] = (uint32_t)(
-          (pulses[i] * 60000.0f) /
-          (PULSES_PER_REV[i] * (float)elapsedMs));
+      measuredRPM[i] = (uint32_t)((pulses[i] * 60000.0f) /
+                                  (PULSES_PER_REV[i] * (float)elapsedMs));
     }
   }
 }
 
+// ---------------------------------------------------------------
+// Display
+// ---------------------------------------------------------------
+
+// One line per fan: ">1  1410/ 40%" (> marks the selected fan)
 void drawDisplay() {
   char line[24];
 
   oled.clearBuffer();
   oled.setFont(u8g2_font_10x20_mf);
-
-  //oled.drawStr(0, 9, "FAN  RPM / DUTY");
 
   for (uint8_t i = 0; i < NUM_FANS; i++) {
     snprintf(line, sizeof(line), "%c%d %5lu/%3u%%",
@@ -401,57 +238,91 @@ void drawDisplay() {
              i + 1,
              (unsigned long)measuredRPM[i],
              dutyPercent[i]);
-
-    oled.drawStr(0, (i+1) * 16 - 1, line);
+    oled.drawStr(0, (i + 1) * 16 - 1, line);
   }
 
- // oled.drawStr(0, 63, "UP/DN: 5%  BOTH: NEXT");
   oled.sendBuffer();
 }
 
-void increaseSelectedDuty() {
-  uint8_t oldDuty = dutyPercent[selectedFan];
+// ---------------------------------------------------------------
+// Buttons
+// ---------------------------------------------------------------
 
-  if (dutyPercent[selectedFan] <= 100 - DUTY_STEP) {
-    dutyPercent[selectedFan] += DUTY_STEP;
-  } else {
-    dutyPercent[selectedFan] = 100;
+void updateButton(Button &button, uint32_t now) {
+  button.pressedEvent = false;
+
+  bool raw = digitalRead(button.pin);
+  if (raw != button.lastRaw) {
+    button.lastRaw = raw;
+    button.changedAt = now;
   }
 
-  if (dutyPercent[selectedFan] != oldDuty) {
-    writeFanDuty(selectedFan);
-    saveSettings();
-    drawDisplay();
+  if (now - button.changedAt >= DEBOUNCE_MS && raw != button.stable) {
+    button.stable = raw;
+    // INPUT_PULLUP: LOW means pressed.
+    if (button.stable == LOW) {
+      button.pressedEvent = true;
+    }
+  }
+}
+
+void serviceButtons(uint32_t now) {
+  updateButton(upButton, now);
+  updateButton(downButton, now);
+
+  bool bothPressed = (upButton.stable == LOW) && (downButton.stable == LOW);
+
+  if (bothPressed) {
+    // Both buttons select the next fan and cancel any pending
+    // single-button change.
+    pendingButton = PENDING_NONE;
+    if (!comboHandled) {
+      comboHandled = true;
+      selectedFan = (selectedFan + 1) % NUM_FANS;
+      saveSettings();
+      drawDisplay();
+    }
+    return;
+  }
+
+  comboHandled = false;
+
+  if (pendingButton == PENDING_NONE) {
+    if (upButton.pressedEvent) {
+      pendingButton = PENDING_UP;
+      pendingButtonAt = now;
+    } else if (downButton.pressedEvent) {
+      pendingButton = PENDING_DOWN;
+      pendingButtonAt = now;
+    }
+  }
+
+  // Apply a single-button action once the chord window has passed
+  // without the other button being pressed.
+  if (pendingButton != PENDING_NONE && now - pendingButtonAt >= CHORD_WINDOW_MS) {
+    uint8_t duty = dutyPercent[selectedFan];
+    if (pendingButton == PENDING_UP) {
+      setFanDuty(selectedFan, duty <= 100 - DUTY_STEP ? duty + DUTY_STEP : 100);
+    } else {
+      setFanDuty(selectedFan, duty >= DUTY_STEP ? duty - DUTY_STEP : 0);
+    }
+    pendingButton = PENDING_NONE;
   }
 }
 
-void decreaseSelectedDuty() {
-  uint8_t oldDuty = dutyPercent[selectedFan];
-
-  if (dutyPercent[selectedFan] >= DUTY_STEP) {
-    dutyPercent[selectedFan] -= DUTY_STEP;
-  } else {
-    dutyPercent[selectedFan] = 0;
-  }
-
-  if (dutyPercent[selectedFan] != oldDuty) {
-    writeFanDuty(selectedFan);
-    saveSettings();
-    drawDisplay();
-  }
-}
+// ---------------------------------------------------------------
+// Web server
+// ---------------------------------------------------------------
 
 bool parseUnsignedArgument(const String &text, int &value) {
-  if (text.length() == 0) {
+  if (text.length() == 0 || text.length() > 3) {
     return false;
   }
-
   for (size_t i = 0; i < text.length(); i++) {
     if (text[i] < '0' || text[i] > '9') {
       return false;
     }
   }
-
   value = text.toInt();
   return true;
 }
@@ -463,26 +334,25 @@ void handleRoot() {
 
 void handleStatus() {
   String json;
-  json.reserve(220);
+  json.reserve(64 + NUM_FANS * 32);
 
   json = "{\"ip\":\"";
   json += WiFi.localIP().toString();
   json += "\",\"selected\":";
-  json += String(selectedFan);
+  json += selectedFan;
+  json += ",\"step\":";
+  json += DUTY_STEP;
   json += ",\"fans\":[";
-
   for (uint8_t i = 0; i < NUM_FANS; i++) {
     if (i > 0) {
-      json += ",";
+      json += ',';
     }
-
     json += "{\"rpm\":";
-    json += String((unsigned long)measuredRPM[i]);
+    json += (unsigned long)measuredRPM[i];
     json += ",\"duty\":";
-    json += String(dutyPercent[i]);
-    json += "}";
+    json += dutyPercent[i];
+    json += '}';
   }
-
   json += "]}";
 
   server.sendHeader("Cache-Control", "no-store");
@@ -490,41 +360,30 @@ void handleStatus() {
 }
 
 void handleSet() {
+  int fanIndex;
+  int newDuty;
+
   if (!server.hasArg("fan") || !server.hasArg("duty")) {
     server.send(400, "text/plain", "Required: fan and duty");
     return;
   }
-
-  int fanIndex;
-  int newDuty;
-
   if (!parseUnsignedArgument(server.arg("fan"), fanIndex) ||
       !parseUnsignedArgument(server.arg("duty"), newDuty)) {
     server.send(400, "text/plain", "fan and duty must be numbers");
     return;
   }
-
-  if (fanIndex < 0 || fanIndex >= NUM_FANS ||
-      newDuty < 0 || newDuty > 100 ||
-      newDuty % DUTY_STEP != 0) {
+  if (fanIndex >= NUM_FANS || newDuty > 100 || newDuty % DUTY_STEP != 0) {
     server.send(400, "text/plain",
-                "Fan must be 0-3; duty must be 0-100 in 5% steps");
+                "fan must be 0-" + String(NUM_FANS - 1) +
+                "; duty must be 0-100 in " + String(DUTY_STEP) + "% steps");
     return;
   }
 
-  bool changed =
-      (selectedFan != (uint8_t)fanIndex) ||
-      (dutyPercent[fanIndex] != (uint8_t)newDuty);
-
-  selectedFan = (uint8_t)fanIndex;
-  dutyPercent[fanIndex] = (uint8_t)newDuty;
-
-  writeFanDuty(fanIndex);
-
-  if (changed) {
+  if (selectedFan != fanIndex) {
+    selectedFan = fanIndex;
     saveSettings();
   }
-
+  setFanDuty(fanIndex, newDuty);
   drawDisplay();
 
   server.send(200, "text/plain", "OK");
@@ -541,34 +400,37 @@ void setupWebServerRoutes() {
   server.onNotFound(handleNotFound);
 }
 
-void serviceWiFiAndWebServer() {
-  uint32_t now = millis();
-
+// Starts the web server once Wi-Fi is up, stops it when Wi-Fi drops,
+// and retries the connection every WIFI_RETRY_MS.
+void serviceWiFiAndWebServer(uint32_t now) {
   if (WiFi.status() == WL_CONNECTED) {
     if (!httpServerStarted) {
       server.begin();
       httpServerStarted = true;
-
       Serial.print("Web interface: http://");
       Serial.println(WiFi.localIP());
     }
-
     server.handleClient();
-  } else {
-    if (httpServerStarted) {
-      server.stop();
-      httpServerStarted = false;
-      Serial.println("Wi-Fi disconnected; web server stopped.");
-    }
+    return;
+  }
 
-    if (now - lastWiFiAttemptMs >= WIFI_RETRY_MS) {
-      lastWiFiAttemptMs = now;
-      Serial.println("Retrying Wi-Fi connection...");
-      WiFi.disconnect();
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    }
+  if (httpServerStarted) {
+    server.stop();
+    httpServerStarted = false;
+    Serial.println("Wi-Fi disconnected; web server stopped.");
+  }
+
+  if (now - lastWiFiAttemptMs >= WIFI_RETRY_MS) {
+    lastWiFiAttemptMs = now;
+    Serial.println("Retrying Wi-Fi connection...");
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   }
 }
+
+// ---------------------------------------------------------------
+// Setup and loop
+// ---------------------------------------------------------------
 
 void setup() {
   Serial.begin(115200);
@@ -581,96 +443,45 @@ void setup() {
   pinMode(UP_BUTTON_PIN, INPUT_PULLUP);
   pinMode(DOWN_BUTTON_PIN, INPUT_PULLUP);
 
-  uint32_t now = millis();
-  upButton.changedAt = now;
-  downButton.changedAt = now;
-
   for (uint8_t i = 0; i < NUM_FANS; i++) {
-    bool pwmOK = ledcAttach(
-        PWM_PINS[i], PWM_FREQUENCY, PWM_RESOLUTION);
-
-    if (!pwmOK) {
+    if (!ledcAttach(PWM_PINS[i], PWM_FREQUENCY, PWM_RESOLUTION)) {
       Serial.printf("PWM setup failed on GPIO %u\n", PWM_PINS[i]);
     }
-
-    pinMode(TACH_PINS[i], INPUT_PULLUP);
-    attachInterrupt(
-        digitalPinToInterrupt(TACH_PINS[i]),
-        tachISRs[i],
-        RISING
-    );
-
     writeFanDuty(i);
+
+    // The fan's tach output is open collector. The internal pull-up
+    // is usually enough; add an external one to 3.3V if the reading
+    // is unstable.
+    pinMode(TACH_PINS[i], INPUT_PULLUP);
+    attachInterrupt(digitalPinToInterrupt(TACH_PINS[i]), tachISRs[i], RISING);
   }
 
   setupWebServerRoutes();
 
+  Serial.print("Connecting to Wi-Fi: ");
+  Serial.println(WIFI_SSID);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  lastWiFiAttemptMs = millis();
 
-  Serial.print("Connecting to Wi-Fi: ");
-  Serial.println(WIFI_SSID);
+  uint32_t now = millis();
+  lastWiFiAttemptMs = now;
+  lastSampleMs = now;
+  upButton.changedAt = now;
+  downButton.changedAt = now;
 
-  lastSampleMs = millis();
   drawDisplay();
 }
 
 void loop() {
+  static uint32_t lastDisplayMs = 0;
   uint32_t now = millis();
 
-  updateButton(upButton, now);
-  updateButton(downButton, now);
-
-  bool upPressed = (upButton.stable == LOW);
-  bool downPressed = (downButton.stable == LOW);
-  bool bothPressed = upPressed && downPressed;
-
-  if (bothPressed) {
-    // Both buttons select the next fan and cancel any
-    // pending single-button duty change.
-    pendingButton = 0;
-
-    if (!comboHandled) {
-      selectedFan = (selectedFan + 1) % NUM_FANS;
-      comboHandled = true;
-
-      saveSettings();
-      drawDisplay();
-    }
-  } else {
-    comboHandled = false;
-
-    if (upButton.pressedEvent && pendingButton == 0) {
-      pendingButton = 1;
-      pendingButtonAt = now;
-    }
-
-    if (downButton.pressedEvent && pendingButton == 0) {
-      pendingButton = 2;
-      pendingButtonAt = now;
-    }
-
-    // Apply an individual button action only after the chord
-    // window has passed without the other button being pressed.
-    if (pendingButton != 0 &&
-        now - pendingButtonAt >= CHORD_WINDOW_MS) {
-      if (pendingButton == 1) {
-        increaseSelectedDuty();
-      } else {
-        decreaseSelectedDuty();
-      }
-
-      pendingButton = 0;
-    }
-  }
-
+  serviceButtons(now);
   updateRPM(now);
-  serviceWiFiAndWebServer();
+  serviceWiFiAndWebServer(now);
 
-  static uint32_t lastDisplayMs = 0;
-  if (now - lastDisplayMs >= 500) {
+  if (now - lastDisplayMs >= DISPLAY_MS) {
     lastDisplayMs = now;
     drawDisplay();
   }
